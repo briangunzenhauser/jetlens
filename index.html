@@ -3549,6 +3549,8 @@
                         plane.longitude != null
                     );
 
+                    rememberTracks(planes);
+
                     logEvent('poll', {
                         status: response.status,
                         ageS: ageMs / 1000,
@@ -5452,6 +5454,37 @@
         const ROUTE_HEADING_TOLERANCE_DEG = 90;
         const ROUTE_TERMINAL_KM = 50;
 
+        // Near an airport, climb or descent faster than this (m/s, about 500 ft/min)
+        // counts as leaving or arriving. Below the height cap only, since en-route
+        // step climbs and descents can happen anywhere above it.
+        const TERMINAL_RATE_MS = 2.5;
+        const TERMINAL_MAX_ABOVE_FIELD_M = 3000; // about 10,000 ft
+
+        // Height of an airport above sea level, metres, from the airport list; null
+        // when the list hasn't loaded or doesn't have it.
+        function airportElevationM(airport) {
+            if (!airports || airport?.lat == null) return null;
+            let best = null, bestD = 3; // km: the same field, not just a nearby one
+            for (const a of airports) {
+                if (Math.abs(a.lat - airport.lat) > 0.05 || Math.abs(a.lon - airport.lon) > 0.05) continue;
+                const d = calculateDistance(airport.lat, airport.lon, a.lat, a.lon);
+                if (d < bestD && a.elevM != null) { best = a; bestD = d; }
+            }
+            return best ? best.elevM : null;
+        }
+
+        // Whether the plane's climb or descent fits the leg end it's near. Fits when
+        // there's nothing to judge by: no rate, on the ground, or well up.
+        function terminalPhaseFits(plane, airport, nearOrigin) {
+            const rate = plane.vertical_rate;
+            if (rate == null || plane.on_ground) return true;
+            const alt = plane.geo_altitude ?? plane.baro_altitude;
+            if (alt == null) return true;
+            const above = alt - (airportElevationM(airport) ?? 0);
+            if (above > TERMINAL_MAX_ABOVE_FIELD_M) return true;
+            return nearOrigin ? rate > -TERMINAL_RATE_MS : rate < TERMINAL_RATE_MS;
+        }
+
         // Unit vector for a point on the globe, for the corridor test below.
         function geoVector(lat, lon) {
             const la = lat * Math.PI / 180;
@@ -5524,7 +5557,14 @@
             // route right next to it.
             const fromOrigin = Math.acos(clamp(dot(o, p))) * EARTH_RADIUS_KM;
             const fromDestination = Math.acos(clamp(dot(d, p))) * EARTH_RADIUS_KM;
-            if (Math.min(fromOrigin, fromDestination) < ROUTE_TERMINAL_KM) return fit;
+            if (Math.min(fromOrigin, fromDestination) < ROUTE_TERMINAL_KM) {
+                // Heading says nothing this close in, but climb and descent do: a
+                // plane descending low near the origin is landing there, not
+                // leaving, and one climbing out near the destination has just taken
+                // off from it. Either way it's on a different leg.
+                return terminalPhaseFits(plane, fromOrigin < fromDestination ? origin : destination,
+                    fromOrigin < fromDestination) ? fit : null;
+            }
             const east = normalize(cross([0, 0, 1], projected));
             const north = cross(projected, east);
             const ahead = cross(normal, projected); // direction of travel, origin -> destination
@@ -5666,10 +5706,44 @@
         const NOT_FLYING_STATUS = /^(Arrived|Canceled|CanceledUncertain)$/i;
         // Arrivals run late; keep a leg in play this long past its arrival time.
         const ARRIVAL_SLACK_MS = 60 * 60 * 1000;
+        // Pushing back this much before the scheduled time is about the earliest
+        // anyone leaves.
+        const DEPARTURE_SLACK_MS = 30 * 60 * 1000;
+        // Faster over the ground than any airliner gets, jet-stream tailwind
+        // included (about 580 knots). The timing test below uses it so that it only
+        // rejects what no plane could do, never a merely fast or slow flight.
+        const MAX_GROUND_SPEED_MS = 300;
+
+        // Whether the plane's position fits the leg's times. On 2026-11-24 N41NE,
+        // flying a local loop at Lancaster at 1:43pm, showed its 10:02am Lancaster ->
+        // State College leg: AeroDataBox still called that leg "Departed" hours
+        // after it landed, and a plane at Lancaster sits on the route's first mile.
+        // A leg is out once its arrival plus slack has passed, whatever the status
+        // says. Before then, the plane must have been able to fly this far since
+        // departure and still be able to land in time, even at top speed.
+        function legFitsClock(plane, leg, now) {
+            if (leg.arrives != null && now > leg.arrives + ARRIVAL_SLACK_MS) return false;
+            if (leg.origin.lat == null || leg.destination.lat == null) return true;
+            if (plane.latitude == null || plane.longitude == null) return true;
+            const flownM = calculateDistance(leg.origin.lat, leg.origin.lon,
+                plane.latitude, plane.longitude) * 1000;
+            const toGoM = calculateDistance(plane.latitude, plane.longitude,
+                leg.destination.lat, leg.destination.lon) * 1000;
+            if (leg.departs != null &&
+                flownM > (now - leg.departs + DEPARTURE_SLACK_MS) / 1000 * MAX_GROUND_SPEED_MS) {
+                return false;
+            }
+            if (leg.arrives != null &&
+                now + toGoM / MAX_GROUND_SPEED_MS * 1000 > leg.arrives + ARRIVAL_SLACK_MS) {
+                return false;
+            }
+            return true;
+        }
 
         // Of an airframe's legs for the day, the one it is flying now: airborne by
-        // status or by the clock, and -- whenever the airports' coordinates are
-        // known -- passing the same corridor test as the free route.
+        // status or by the clock, fitting the clock either way, and -- whenever the
+        // airports' coordinates are known -- passing the same corridor test as the
+        // free route.
         function airborneLeg(plane, legs) {
             const now = Date.now();
             return legs.find(leg => {
@@ -5678,6 +5752,9 @@
                 const byClock = leg.departs != null && leg.departs <= now &&
                     (leg.arrives == null || now <= leg.arrives + ARRIVAL_SLACK_MS);
                 if (!saysAirborne && !byClock) return false;
+                // A status of "in the air" is only as fresh as AeroDataBox's last
+                // update, so it never overrules the clock.
+                if (!legFitsClock(plane, leg, now)) return false;
                 const located = leg.origin.lat != null && leg.destination.lat != null;
                 // Without coordinates there's nothing to check the clock against, so
                 // only AeroDataBox's own "in the air" status is trusted then.
@@ -5759,6 +5836,167 @@
             return null;
         }
 
+        // ---- What the plane's own movement proves about its route ----
+        //
+        // Route sources are guesses matched to the plane; the feed is what the plane
+        // is actually doing. Low over an airport and climbing away, it has just taken
+        // off there; low and descending towards one, it's landing there. That much is
+        // known even for a private flight no source lists, and it's a check on the
+        // sources when they do answer. The bounds are tight on purpose: a wrong
+        // airport here would be as bad as a wrong route.
+        const OBSERVED_RADIUS_KM = 6;
+        const OBSERVED_MAX_ABOVE_FIELD_M = 750; // about 2,500 ft
+        const OBSERVED_MIN_RATE_MS = 2.5;       // about 500 ft/min
+        // Climbing away: track within this of the bearing out from the airport.
+        // Landing: within this of the bearing in to it. Not judged right over the
+        // field, where the bearing turns with every metre.
+        const OBSERVED_TRACK_TOLERANCE_DEG = 60;
+        const OBSERVED_OVERHEAD_KM = 1.5;
+
+        // A few minutes of each plane's fixes, so a climb-out or landing has to hold
+        // over time and not just in one snapshot. One fix can mislead: a jet out of
+        // Newark crossing Teterboro at 2,000 ft, climbing and pointed away from it,
+        // looks for that moment exactly like a Teterboro departure. A few polls
+        // earlier it was farther from Teterboro, which a departure from there can't be.
+        const TRACK_MEMORY_MS = 5 * 60 * 1000;
+        // The earlier fix compared against must be at least this old.
+        const OBSERVED_MIN_SPAN_MS = 15 * 1000;
+        const trackMemory = new Map();
+
+        function rememberTracks(list) {
+            const now = Date.now();
+            for (const p of list) {
+                if (p.on_ground || p.latitude == null || p.longitude == null) continue;
+                const alt = p.geo_altitude ?? p.baro_altitude;
+                if (alt == null) continue;
+                let fixes = trackMemory.get(p.icao24);
+                if (!fixes) trackMemory.set(p.icao24, fixes = []);
+                if (fixes.length && fixes[fixes.length - 1].t >= p.fetchedAt) continue;
+                fixes.push({ t: p.fetchedAt, lat: p.latitude, lon: p.longitude, alt });
+            }
+            for (const [hex, fixes] of trackMemory) {
+                while (fixes.length && fixes[0].t < now - TRACK_MEMORY_MS) fixes.shift();
+                if (!fixes.length) trackMemory.delete(hex);
+            }
+        }
+
+        // { airport, role: 'origin' | 'destination' } or null. `airport` is an entry
+        // from the airport list.
+        function observedEnd(plane) {
+            if (!airports || plane.on_ground) return null;
+            if (plane.latitude == null || plane.longitude == null) return null;
+            const rate = plane.vertical_rate;
+            const alt = plane.geo_altitude ?? plane.baro_altitude;
+            if (rate == null || alt == null || Math.abs(rate) < OBSERVED_MIN_RATE_MS) return null;
+            const near = [];
+            for (const a of airports) {
+                if (Math.abs(a.lat - plane.latitude) > 0.1 || Math.abs(a.lon - plane.longitude) > 0.15) continue;
+                const d = calculateDistance(plane.latitude, plane.longitude, a.lat, a.lon);
+                if (d < OBSERVED_RADIUS_KM) near.push({ a, d });
+            }
+            // Two listed airports in reach and there's no telling which one; the
+            // list also leaves out most private strips, which is why the radius is
+            // small.
+            if (near.length !== 1) return null;
+            const { a, d } = near[0];
+            if (a.elevM == null || alt - a.elevM > OBSERVED_MAX_ABOVE_FIELD_M) return null;
+            const climbing = rate > 0;
+            if (d > OBSERVED_OVERHEAD_KM && plane.true_track != null) {
+                const out = calculateBearing(a.lat, a.lon, plane.latitude, plane.longitude);
+                const want = climbing ? out : (out + 180) % 360;
+                const diff = Math.abs(((plane.true_track - want) % 360 + 540) % 360 - 180);
+                if (diff > OBSERVED_TRACK_TOLERANCE_DEG) return null;
+            } else if (d > OBSERVED_OVERHEAD_KM) {
+                return null;
+            }
+            // The oldest remembered fix must agree: closer and lower for a
+            // departure, farther and higher for a landing. None old enough, no claim.
+            const earlier = (trackMemory.get(plane.icao24) || [])
+                .find(f => f.t <= plane.fetchedAt - OBSERVED_MIN_SPAN_MS);
+            if (!earlier) return null;
+            const earlierD = calculateDistance(earlier.lat, earlier.lon, a.lat, a.lon);
+            const agrees = climbing ? earlierD < d && earlier.alt < alt
+                                    : earlierD > d && earlier.alt > alt;
+            if (!agrees) return null;
+            return { airport: a, role: climbing ? 'origin' : 'destination' };
+        }
+
+        // Names for the airport list's codes, fetched once and only when needed.
+        let airportNames = null;
+        async function loadAirportNames() {
+            if (!airportNames) {
+                airportNames = fetchWithTimeout('/airport-names.json', 8000)
+                    .then(r => r.ok ? r.json() : Promise.reject(new Error(`status ${r.status}`)))
+                    .catch(error => {
+                        console.log('airport names failed to load:', error);
+                        airportNames = null; // try again next time
+                        return null;
+                    });
+            }
+            return airportNames;
+        }
+
+        // The airport list's entry in the shape both route sources use.
+        async function observedAirport(a) {
+            const [name, city, country, icao] = (await loadAirportNames())?.[a.code] || [];
+            return {
+                icao: icao || null,
+                iata: /^[A-Z]{3}$/.test(a.code) ? a.code : null,
+                name: name || a.code,
+                location: city || null,
+                countryiso2: country || null,
+                lat: a.lat,
+                lon: a.lon,
+            };
+        }
+
+        // Whether a route end is the airport the plane was seen at.
+        const sameAirport = (end, a) =>
+            end?.lat != null && calculateDistance(end.lat, end.lon, a.lat, a.lon) < 3;
+
+        // Only the end that was seen; the other reads "Not known". No trip bar,
+        // since there's no line to draw.
+        async function describeObserved(seen) {
+            const airport = await observedAirport(seen.airport);
+            const region = await getAirportRegion(airport.icao);
+            const side = seen.role;
+            const other = side === 'origin' ? 'destination' : 'origin';
+            return {
+                [side]: airport.name,
+                [side + 'Sub']: subLocation(airport, region),
+                [side + 'Code']: airport.iata || airport.icao || seen.airport.code,
+                [side + 'City']: airportCity(airport, region),
+                [other]: 'Not known',
+                [other + 'Sub']: '',
+                [other + 'Code']: null,
+                [other + 'City']: '',
+                originPos: null,
+                destinationPos: null,
+                source: 'observed',
+            };
+        }
+
+        // The route sources' answer, checked against what the plane is seen doing.
+        // Seen climbing out of or landing at an airport that isn't the route's
+        // matching end means the route is wrong, and what was seen is shown instead.
+        async function checkedRoute(plane, route) {
+            const seen = observedEnd(plane);
+            if (!seen) return route;
+            if (route) {
+                const pos = seen.role === 'origin' ? route.originPos : route.destinationPos;
+                if (!pos || sameAirport(pos, seen.airport)) return route;
+                logEvent('route-contradicted', {
+                    hex: plane.icao24, cs: plane.callsign, source: route.source,
+                    route: `${route.originCode}-${route.destinationCode}`,
+                    seen: `${seen.role} ${seen.airport.code}`,
+                });
+            }
+            logEvent('route-observed', {
+                hex: plane.icao24, cs: plane.callsign, seen: `${seen.role} ${seen.airport.code}`,
+            });
+            return describeObserved(seen);
+        }
+
         async function getRouteInfo(plane) {
             const callsign = plane.callsign;
             const cs = callsign && callsign !== 'N/A' ? callsign.trim() : null;
@@ -5770,7 +6008,7 @@
             // for no reason; the route is what the panel is actually waiting on.
             const [airframe, route] = await Promise.all([
                 fetchAirframe(plane.icao24),
-                fetchBestRoute(plane, cs),
+                fetchBestRoute(plane, cs).then(r => checkedRoute(plane, r)),
             ]);
 
             if (!airframe && !route) return null;

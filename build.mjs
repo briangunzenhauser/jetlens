@@ -76,6 +76,9 @@ async function build() {
     // The airport list for airport view, fetched by the page when it starts. Built
     // by scripts/airports.mjs; copied as is, since it's already compact JSON.
     copyFileSync(join(root, 'data', 'airports.json'), join(OUT_DIR, 'airports.json'));
+    // Airport names, fetched only when the info panel names an airport it saw a
+    // plane leave or land at.
+    copyFileSync(join(root, 'data', 'airport-names.json'), join(OUT_DIR, 'airport-names.json'));
 
     const kb = n => (n / 1024).toFixed(1) + ' kB';
     console.log(`built dist/index.html  ${kb(src.length)} -> ${kb(html.length)} raw ` +

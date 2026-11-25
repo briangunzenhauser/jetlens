@@ -9,6 +9,10 @@
 // the places someone might stand at a window watching planes. About 6,000.
 // Each entry is [code, lat, lon, elevation in metres or null, size], size being
 // 'l', 'm' or 's'. Rerun now and then; airports rarely change.
+//
+// It also writes data/airport-names.json, { code: [name, city, country, icao] },
+// which the info panel fetches only when it needs to name an airport a plane was
+// seen leaving or landing at. Kept apart so the list every visit loads stays small.
 
 import { readFileSync, writeFileSync } from 'fs';
 import { dirname, join } from 'path';
@@ -44,13 +48,17 @@ const col = Object.fromEntries(header.map((name, i) => [name, i]));
 const SIZE = { large_airport: 'l', medium_airport: 'm', small_airport: 's' };
 
 const out = [];
+const names = {};
 for (const r of rows) {
     const size = SIZE[r[col.type]];
     if (!size) continue;
     if (size === 's' && r[col.scheduled_service] !== 'yes') continue;
     const elevFt = r[col.elevation_ft];
+    const code = r[col.iata_code] || r[col.icao_code] || r[col.ident];
+    names[code] = [r[col.name] || null, r[col.municipality] || null,
+        r[col.iso_country] || null, r[col.icao_code] || r[col.gps_code] || null];
     out.push([
-        r[col.iata_code] || r[col.icao_code] || r[col.ident],
+        code,
         +Number(r[col.latitude_deg]).toFixed(4),
         +Number(r[col.longitude_deg]).toFixed(4),
         elevFt === '' ? null : Math.round(Number(elevFt) * 0.3048),
@@ -60,4 +68,5 @@ for (const r of rows) {
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..');
 writeFileSync(join(root, 'data', 'airports.json'), JSON.stringify(out));
+writeFileSync(join(root, 'data', 'airport-names.json'), JSON.stringify(names));
 console.log(`wrote data/airports.json: ${out.length} airports`);
