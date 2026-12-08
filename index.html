@@ -1350,6 +1350,7 @@
             color: rgba(11, 44, 77, 0.65);
             text-align: center;
             padding: 0 40px;
+            white-space: pre-line; /* the stall hint goes on its own line */
         }
 
         #start-btn {
@@ -2999,8 +3000,14 @@
         const round = (x, places = 2) =>
             typeof x === 'number' && Number.isFinite(x) ? +x.toFixed(places) : x ?? null;
 
-        // Show start button on page load
-        window.addEventListener('load', () => {
+        // Show the start button as soon as this script has finished running. Not on
+        // 'load' (nor DOMContentLoaded): both wait for the Umami script and the font
+        // CSS, both third-party, and when either stalls -- a weak cell signal, a
+        // blocker that drops the request rather than refusing it -- the start screen
+        // sat on its spinner with no button for as long as the stall lasted. A timeout
+        // of 0 runs after the rest of this script, so the consts declared further
+        // down (waveKey, uiMode...) exist by then.
+        setTimeout(() => {
             if (debugMode) {
                 document.getElementById('debug').hidden = false;
                 document.getElementById('debug-mark').addEventListener('click', markCrosshair);
@@ -3028,7 +3035,7 @@
             startBtn.style.display = 'block';
             if (isInAppBrowser) permissionNote.textContent = OPEN_IN_BROWSER_HINT;
             permissionNote.style.display = 'block';
-        });
+        }, 0);
 
         // The intro card is a read-once message, so hold it long enough to actually
         // read: ~200 words/min over its length, plus a beat to notice it and focus.
@@ -3080,6 +3087,8 @@
         // Initialize the app when user clicks start button
         startBtn.addEventListener('click', init);
 
+        const STALL_HINT_MS = 15000;
+
         // Initialize the app
         async function init() {
             // The button is relabelled 'Try Again' by the catch below, so this
@@ -3089,6 +3098,22 @@
             // Tracks how far init got, so a failure reports which permission gate
             // it died at rather than just that it died.
             let stage = 'motion';
+            // Each step shows its own progress line. A step that is still going after
+            // STALL_HINT_MS is almost always a permission prompt nobody has answered,
+            // or one an app's built-in browser never showed: the camera request has
+            // no time limit, and the location one's 10s only starts once the prompt
+            // is answered. So the line gains a hint rather than spinning silently.
+            let stallTimer;
+            const showStep = text => {
+                clearTimeout(stallTimer);
+                loadingText.textContent = text;
+                stallTimer = setTimeout(() => {
+                    loadingText.textContent = text + '\n' + (isInAppBrowser
+                        ? OPEN_IN_BROWSER_HINT
+                        : 'Still waiting. Look for a permission prompt, or reload the page.');
+                    track('init-stalled', { stage });
+                }, STALL_HINT_MS);
+            };
             try {
                 track('start-tapped', { retry, inApp: isInAppBrowser });
 
@@ -3102,7 +3127,7 @@
                 // This MUST happen in response to a user gesture
                 if (typeof DeviceOrientationEvent !== 'undefined' && 
                     typeof DeviceOrientationEvent.requestPermission === 'function') {
-                    loadingText.textContent = 'Requesting motion sensors...';
+                    showStep('Requesting motion sensors...');
                     let permission;
                     try {
                         permission = await DeviceOrientationEvent.requestPermission();
@@ -3139,7 +3164,7 @@
 
                 // Request camera access
                 stage = 'camera';
-                loadingText.textContent = 'Requesting camera access...';
+                showStep('Requesting camera access...');
                 const stream = await navigator.mediaDevices.getUserMedia({
                     video: {
                         facingMode: 'environment',
@@ -3152,7 +3177,7 @@
 
                 // Get user location
                 stage = 'location';
-                loadingText.textContent = 'Getting your location...';
+                showStep('Getting your location...');
                 userLocation = await getUserLocation();
                 track('location-granted');
                 loadAirports();
@@ -3160,6 +3185,7 @@
                 watchLocation();
 
                 // Hide loading screen and hand off to the intro card
+                clearTimeout(stallTimer);
                 loading.classList.add('hidden');
                 showIntro();
 
@@ -3177,6 +3203,7 @@
                 track('session-started');
 
             } catch (error) {
+                clearTimeout(stallTimer);
                 track('init-failed', {
                     stage,
                     reason: errorReason(error),
