@@ -510,13 +510,18 @@
 
         /* ?wave: Start and "I'm on a plane" as one pair -- a shrink-to-fit grid, so
            both take the wider one's width, set closer to each other (14px) than to
-           the note below (16px + 12px). Hidden with the Start button while loading. */
+           the note below (16px + 12px). Hidden with the Start button while loading.
+
+           Both states are classes the script sets (showStartButtons), not :has()
+           rules on the buttons' style/hidden attributes. Safari didn't always
+           re-check those :has() rules when the attribute changed, so on some loads
+           the button was set to show while the pair stayed hidden. */
         .start-buttons {
             display: grid;
             gap: 14px;
         }
-        .start-buttons:has(> #start-btn[style*="none"]) { display: none; }
-        .start-buttons:has(> #onboard-btn:not([hidden])) + #permission-note { margin-top: 12px; }
+        .start-buttons.is-hidden { display: none; }
+        .start-buttons.has-onboard + #permission-note { margin-top: 12px; }
         #onboard-btn {
             padding: 12px 28px;
             border-radius: 999px;
@@ -1734,7 +1739,7 @@
         <div class="start-group">
             <div class="spinner"></div>
             <div id="loading-text">Initializing camera and sensors...</div>
-            <div class="start-buttons">
+            <div class="start-buttons is-hidden">
                 <button id="start-btn" style="display: none;">Start JetLens</button>
                 <button id="onboard-btn" type="button" hidden>I'm on a plane</button>
             </div>
@@ -3015,7 +3020,10 @@
             }
             initFilterTab();
             if (targetMode) initAlign();
-            if (waveKey) document.getElementById('onboard-btn').hidden = false;
+            if (waveKey) {
+                document.getElementById('onboard-btn').hidden = false;
+                document.querySelector('.start-buttons').classList.add('has-onboard');
+            }
             if (waveKey && new URLSearchParams(location.search).get('ride')) {
                 startOnboard();
                 return;
@@ -3032,7 +3040,7 @@
             // line is reused for progress and errors once init starts.
             loadingText.style.display = 'none';
             document.querySelector('.spinner').style.display = 'none';
-            startBtn.style.display = 'block';
+            showStartButtons(true);
             if (isInAppBrowser) permissionNote.textContent = OPEN_IN_BROWSER_HINT;
             permissionNote.style.display = 'block';
         }, 0);
@@ -3087,6 +3095,13 @@
         // Initialize the app when user clicks start button
         startBtn.addEventListener('click', init);
 
+        // The Start button and the pair it sits in, shown or hidden together. See
+        // .start-buttons in the CSS for why the pair is a class, not a :has() rule.
+        function showStartButtons(show) {
+            startBtn.style.display = show ? 'block' : 'none';
+            document.querySelector('.start-buttons').classList.toggle('is-hidden', !show);
+        }
+
         const STALL_HINT_MS = 15000;
 
         // Initialize the app
@@ -3118,7 +3133,7 @@
                 track('start-tapped', { retry, inApp: isInAppBrowser });
 
                 // Hide start button, show spinner and the progress/error line
-                startBtn.style.display = 'none';
+                showStartButtons(false);
                 permissionNote.style.display = 'none';
                 loadingText.style.display = 'block';
                 document.querySelector('.spinner').style.display = 'block';
@@ -3216,7 +3231,7 @@
                 // Show start button again to let user retry
                 document.querySelector('.spinner').style.display = 'none';
                 startBtn.textContent = 'Try Again';
-                startBtn.style.display = 'block';
+                showStartButtons(true);
                 permissionNote.style.display = 'block';
             }
         }
