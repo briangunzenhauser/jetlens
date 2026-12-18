@@ -46,21 +46,23 @@
             color: #fff;
         }
 
+        /* Sized to the viewport itself (100% of a fixed box's containing block), not
+           100vw/100vh. iOS Safari can hand back stale vh/vw units after the phone is
+           locked and woken, and the camera came back smaller than the screen. 100%
+           follows the live viewport -- the same box innerWidth/innerHeight measure,
+           which is what the marker projection uses, so feed and markers stay aligned. */
         #video {
             position: fixed;
             top: 0;
             left: 0;
-            width: 100vw;
-            height: 100vh;
+            width: 100%;
+            height: 100%;
             object-fit: cover;
         }
 
         #overlay {
             position: fixed;
-            top: 0;
-            left: 0;
-            width: 100vw;
-            height: 100vh;
+            inset: 0;
             pointer-events: none;
         }
 
